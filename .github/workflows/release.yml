@@ -1,0 +1,144 @@
+name: Publish release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag format, package version, and main history
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+|-(alpha|beta|rc)[0-9]*)?$ ]]; then
+            echo "Invalid tag '$TAG'. Use a version tag such as v0.1.5, v0.1.5.4, or v0.2.0-beta1."
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "The tagged commit must be in the history of origin/main."
+            exit 1
+          fi
+
+          python3 - "$TAG" <<'PY'
+          import pathlib, re, sys, tomllib
+
+          tag = sys.argv[1]
+          tag_version = tag.removeprefix("v")
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          pyproject_version = pyproject["project"]["version"]
+          if pyproject_version != tag_version:
+              sys.exit(
+                  f"Tag version '{tag_version}' does not match pyproject.toml version '{pyproject_version}'."
+              )
+
+          meson_text = pathlib.Path("meson.build").read_text(encoding="utf-8")
+          match = re.search(r"version\s*:\s*'([^']+)'", meson_text)
+          if not match:
+              sys.exit("Could not parse project version from meson.build.")
+          meson_version = match.group(1)
+          if meson_version != tag_version:
+              sys.exit(
+                  f"Tag version '{tag_version}' does not match meson.build version '{meson_version}'."
+              )
+
+          print(f"Verified tag {tag} matches pyproject.toml and meson.build ({tag_version}).")
+          PY
+
+  build:
+    needs: verify
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dorade-reader-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify all release assets are present
+        run: |
+          python3 - <<'PYTHON'
+          import re
+          from collections import Counter
+          from pathlib import Path
+
+          dist = Path("dist")
+          platforms = {
+              "manylinux_x86_64": r"manylinux.*_x86_64",
+              "manylinux_aarch64": r"manylinux.*_aarch64",
+              "win_amd64": r"win_amd64",
+              "win_arm64": r"win_arm64",
+              "macosx_x86_64": r"macosx_.*_x86_64",
+              "macosx_arm64": r"macosx_.*_arm64",
+          }
+          expected = Counter(
+              (f"cp3{minor}", platform)
+              for minor in range(9, 16)
+              for platform in platforms
+              if platform != "win_arm64" or minor >= 11
+          )
+          actual = Counter()
+          for wheel in dist.glob("*.whl"):
+              python, abi, tags = wheel.stem.rsplit("-", 3)[1:]
+              matches = [
+                  name for name, pattern in platforms.items()
+                  if all(re.fullmatch(pattern, tag) for tag in tags.split("."))
+              ]
+              if len(matches) != 1 or python != abi:
+                  raise SystemExit(f"Unexpected wheel tags in {wheel.name}")
+              actual[python, matches[0]] += 1
+
+          if actual != expected or len(list(dist.glob("*.tar.gz"))) != 1:
+              raise SystemExit(
+                  f"Expected {sum(expected.values())} wheels and 1 sdist. Missing wheels: {expected - actual}. "
+                  f"Unexpected wheels: {actual - expected}."
+              )
+          PYTHON
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          options=()
+          if [[ "$TAG" =~ (-(alpha|beta|rc)[0-9]*$|[0-9](a|b|rc)[0-9]+$) ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/*.whl dist/*.tar.gz \
+            --verify-tag --title "Release $TAG" --notes "" "${options[@]}"
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: publish
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dorade-reader-*
+          path: dist
+          merge-multiple: true
+
+      - name: Upload to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          password: ${{ secrets.PYPI_API_TOKEN }}
